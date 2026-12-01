@@ -97,13 +97,69 @@
     done();
   }
 
+  function formatDomainAge(st) {
+    if (st.domainAgeDays === null || st.domainAgeDays === undefined) return '';
+    if (st.domainAgeDays >= 365) {
+      return ` · RDAP ${(st.domainAgeDays / 365).toFixed(1)}年`;
+    }
+    return ` · RDAP 新網域 ${st.domainAgeDays}天`;
+  }
+
+  // 非 AI 一頁式詐騙關鍵字分組偵測（搭配背景 RDAP 網域年齡排除老牌電商誤報）
+  const SCAM_KEYWORD_GROUPS = [
+    ['貨到付款', '超商取貨', '7-11取貨', '全家取貨', '免運費', '貨到再付'],
+    ['限時', '倒數', '最後機會', '搶購', '買一送一', '下殺', '僅剩'],
+    ['立即訂購', '填寫訂單', '訂購人', '收件人', 'line客服', '今日下單']
+  ];
+
+  function scanPageScamSignals() {
+    try {
+      if (!document.body) return;
+      const text = (document.body.innerText || '').slice(0, 25000).toLowerCase();
+      if (!text) return;
+
+      let matchedGroups = 0;
+      const matchedKeywords = [];
+      for (const group of SCAM_KEYWORD_GROUPS) {
+        let groupHit = false;
+        for (const kw of group) {
+          if (text.includes(kw)) {
+            groupHit = true;
+            if (!matchedKeywords.includes(kw)) matchedKeywords.push(kw);
+          }
+        }
+        if (groupHit) matchedGroups++;
+      }
+
+      const hasOrderForm = Boolean(
+        document.querySelector('input[type="tel"], input[name*="phone" i], input[placeholder*="手機"], input[placeholder*="姓名"]')
+      );
+
+      if (matchedGroups >= 2) {
+        chrome.runtime.sendMessage({
+          type: 'WEBGUARD_PAGE_SCAM_SIGNALS',
+          matchedGroups,
+          matchedKeywords,
+          hasOrderForm
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+
   function buildFullReportText(st, displayBytes) {
+    const ageStr = st.domainAgeDays !== null && st.domainAgeDays !== undefined
+      ? `${st.domainAgeDays} 天 (${st.domainRegDate || ''})`
+      : '未知/老牌信任站';
     const lines = [
       `請幫我分析以下網站的資安狀態是否安全：`,
-      `網站網域：${st.mainDomain || location.hostname}`,
+      `網站網域：${st.mainDomain || location.hostname} | RDAP 網域年齡：${ageStr}`,
       `狀態判定：${st.status.label}（${st.status.reason || '無'}）`,
       `HTTPS：${st.isHttps ? '是' : '否'} | 總大小：${formatBytes(displayBytes)} | 連線數：${st.requestCount}`
     ];
+    if (st.scamWarning) {
+      lines.push(`\n[一頁式 / 新網域警示]`);
+      lines.push(`- ${st.scamWarning.title}：${st.scamWarning.detail}`);
+    }
     if (st.keyloggers.length) {
       lines.push(`\n[側錄警報]`);
       st.keyloggers.forEach((k) => {
@@ -234,7 +290,35 @@
         color: #fde68a;
         box-shadow: 0 6px 20px rgba(212,175,55,0.35), 0 0 0 1px rgba(251,191,36,0.4);
       }
+      .wg-pill.level-scamwarn {
+        border: 2.5px solid #eab308;
+        color: #fef08a;
+      }
       .wg-pill.level-red { border: 2.5px solid #ef4444; animation: wg-pulse 1.6s infinite; }
+
+      .wg-pill.wg-slow-flash {
+        animation: wg-slow-ring 2.6s ease-in-out infinite;
+      }
+      .wg-warn-sym {
+        font-size: 13px;
+        line-height: 1;
+        animation: wg-sym-breathe 2.6s ease-in-out infinite;
+      }
+
+      @keyframes wg-slow-ring {
+        0%, 100% {
+          box-shadow: 0 0 0 0 rgba(250, 204, 21, 0.15), 0 6px 20px rgba(0,0,0,0.4);
+          border-color: rgba(234, 179, 8, 0.45);
+        }
+        50% {
+          box-shadow: 0 0 0 7px rgba(250, 204, 21, 0.55), 0 0 18px rgba(250, 204, 21, 0.65);
+          border-color: #fde047;
+        }
+      }
+      @keyframes wg-sym-breathe {
+        0%, 100% { opacity: 0.45; transform: scale(0.92); }
+        50% { opacity: 1; transform: scale(1.12); }
+      }
 
       @keyframes wg-pulse {
         0%, 100% { box-shadow: 0 0 0 0 rgba(239,68,68,0.55), 0 6px 20px rgba(0,0,0,0.35); }
@@ -246,6 +330,7 @@
       .level-orange .wg-dot { background: #f97316; }
       .level-black .wg-dot { background: #0f172a; border: 1.5px solid #e2e8f0; }
       .level-blackgold .wg-dot { background: #fbbf24; box-shadow: 0 0 6px #fbbf24; }
+      .level-scamwarn .wg-dot { background: #facc15; box-shadow: 0 0 6px #facc15; }
       .level-red .wg-dot { background: #ef4444; }
 
       .wg-meta { color: #94a3b8; font-weight: 500; font-size: 11px; }
@@ -289,6 +374,7 @@
         border: 2px solid #d4af37;
         box-shadow: 0 16px 40px rgba(212,175,55,0.28), 0 0 0 1px rgba(251,191,36,0.35);
       }
+      .wg-panel.level-scamwarn { border: 2px solid #eab308; }
       .wg-panel.level-red { border: 2px solid #ef4444; }
 
       .wg-header {
@@ -353,6 +439,7 @@
       .wg-badge-ad { background: #f97316; color: #fff; }
       .wg-badge-red { background: #ef4444; color: #fff; }
       .wg-badge-blackgold { background: #09090b; color: #fbbf24; border: 1px solid #d4af37; }
+      .wg-badge-scam { background: #422006; color: #fde047; border: 1px solid #eab308; }
       .wg-block-btn {
         background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4);
         border-radius: 6px; padding: 3px 7px; font-size: 10px; cursor: pointer; flex-shrink: 0;
@@ -491,20 +578,22 @@
 
     const displayBytes = Math.max(st.totalBytes || 0, getPerfPageBytes());
     const levelClass = `level-${st.status.level}`;
+    const slowFlashClass = st.status.slowFlash ? 'wg-slow-flash' : '';
+    const warnSymHtml = st.status.slowFlash ? '<span class="wg-warn-sym">⚠️</span>' : '<span class="wg-dot"></span>';
 
     if (!isExpanded) {
       if (isMinimized && !safeCloseMode && !isHovering) {
         container.innerHTML = `
-          <div class="wg-pill wg-circle ${levelClass}" id="wg-pill-btn" title="${escapeHtml(st.status.label)} - ${escapeHtml(st.status.reason)}">
-            <span class="wg-dot"></span>
+          <div class="wg-pill wg-circle ${levelClass} ${slowFlashClass}" id="wg-pill-btn" title="${escapeHtml(st.status.label)} - ${escapeHtml(st.status.reason)}">
+            ${warnSymHtml}
           </div>
         `;
         bindEvents(st);
         return;
       }
       container.innerHTML = `
-        <div class="wg-pill ${levelClass}" id="wg-pill-btn" title="${escapeHtml(st.status.reason)}">
-          <span class="wg-dot"></span>
+        <div class="wg-pill ${levelClass} ${slowFlashClass}" id="wg-pill-btn" title="${escapeHtml(st.status.reason)}">
+          ${warnSymHtml}
           <span>${escapeHtml(st.status.label)}</span>
           <span class="wg-meta">${st.requestCount} 連線 · ${formatBytes(displayBytes)}</span>
           <button class="wg-ko-pill-btn ${safeCloseMode ? 'active' : ''}" id="wg-ko-pill-btn" title="免點假X：啟動後直接點廣告即可移除 (ESC 退出)">
@@ -552,6 +641,20 @@
       }
     } else {
       const items = [];
+      if (st.scamWarning) {
+        const copyText = `請幫我檢查「${st.mainDomain || location.hostname}」是否為一頁式詐騙或免洗釣魚網站：\n警示：${st.scamWarning.title}\n細節：${st.scamWarning.detail}`;
+        items.push(`
+          <div class="wg-row">
+            <div class="wg-row-main">
+              <div class="wg-row-domain"><span class="wg-badge wg-badge-scam">⚠️ 一頁式/新網域</span> ${escapeHtml(st.scamWarning.title)}</div>
+              <div class="wg-row-sub" style="display:block;white-space:normal;">${escapeHtml(st.scamWarning.detail)}</div>
+            </div>
+            <div class="wg-row-actions">
+              <button class="wg-copy-btn" data-copy="${escapeHtml(copyText)}" title="複製去問 Gemini / Google">📋</button>
+            </div>
+          </div>
+        `);
+      }
       for (const h of (st.threatHits || [])) {
         const copyText = `請幫我確認在「${st.mainDomain || location.hostname}」被黑金清單直接封鎖的這個目標：\n目標：${h.target}\n分類：${h.category}\n清單來源：${h.listName}`;
         items.push(`
@@ -616,10 +719,10 @@
         <div class="wg-header">
           <div class="wg-title-group">
             <div class="wg-status-title">
-              <span class="wg-dot"></span>
+              ${warnSymHtml}
               <span>${escapeHtml(st.status.label)}</span>
             </div>
-            <div class="wg-domain">${st.isHttps ? '🔒' : '⚠️ HTTP'} ${escapeHtml(st.mainDomain || location.hostname)}</div>
+            <div class="wg-domain">${st.isHttps ? '🔒' : '⚠️ HTTP'} ${escapeHtml(st.mainDomain || location.hostname)}${escapeHtml(formatDomainAge(st))}</div>
           </div>
           <button class="wg-close-btn" id="wg-collapse-btn" title="收合">✕</button>
         </div>
@@ -652,7 +755,7 @@
           </button>
         </div>
         <div class="wg-tabs">
-          <div class="wg-tab ${activeTab === 'threats' ? 'active' : ''}" data-tab="threats">已封鎖與威脅 (${(st.threatHits?.length || 0) + st.keyloggers.length + st.redirects.length + st.suspiciousDownloads.length})</div>
+          <div class="wg-tab ${activeTab === 'threats' ? 'active' : ''}" data-tab="threats">已封鎖與威脅 (${(st.scamWarning ? 1 : 0) + (st.threatHits?.length || 0) + st.keyloggers.length + st.redirects.length + st.suspiciousDownloads.length})</div>
           <div class="wg-tab ${activeTab === 'connections' ? 'active' : ''}" data-tab="connections">連線與 IP (${st.connections.length})</div>
         </div>
         <div class="wg-body">${bodyHtml}</div>
@@ -755,18 +858,24 @@
     document.addEventListener('DOMContentLoaded', () => {
       ensureUI();
       requestState();
+      scanPageScamSignals();
     });
   } else {
     ensureUI();
     requestState();
+    scanPageScamSignals();
   }
 
   if (document.readyState !== 'complete') {
     window.addEventListener('load', () => {
       pageLoaded = true;
       requestState();
+      scanPageScamSignals();
       scheduleShrink();
     });
   }
-  setTimeout(requestState, 1200);
+  setTimeout(() => {
+    requestState();
+    scanPageScamSignals();
+  }, 2200);
 })();
