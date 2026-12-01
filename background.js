@@ -1,4 +1,4 @@
-// WebGuard Island - Background Service Worker
+// WebGuard Island v1.1 - Background Service Worker
 
 const AD_AND_TRACKER_PATTERNS = [
   'doubleclick.net',
@@ -32,8 +32,39 @@ const AD_AND_TRACKER_PATTERNS = [
   'onclasrv.com'
 ];
 
-// 三類外部公開清單來源（手動更新）
+// 老牌信任主站（免除一頁式關鍵字誤報與重複查 RDAP）
+const TRUSTED_ESTABLISHED_ROOTS = new Set([
+  'google.com', 'youtube.com', 'facebook.com', 'instagram.com', 'threads.net',
+  'x.com', 'twitter.com', 'github.com', 'microsoft.com', 'live.com', 'apple.com',
+  'momoshop.com.tw', 'momo.com.tw', 'pchome.com.tw', 'shopee.tw', 'shopee.com',
+  'books.com.tw', 'eslite.com', 'yahoo.com', 'gamer.com.tw', 'ptt.cc',
+  'dcard.tw', 'mobile01.com', 'costco.com.tw', 'pxmart.com.tw', 'carrefour.com.tw',
+  'unimart.com.tw', '7-11.com.tw', 'family.com.tw', 'post.gov.tw'
+]);
+
+const TWO_LEVEL_SUFFIXES = new Set([
+  'com.tw', 'org.tw', 'net.tw', 'edu.tw', 'gov.tw', 'idv.tw',
+  'co.jp', 'ne.jp', 'or.jp', 'co.uk', 'org.uk', 'com.hk', 'com.sg', 'com.cn', 'com.vn'
+]);
+
+// 三類外部公開清單來源（含台灣警政署 165 官方公開資料集）
 const THREAT_LIST_SOURCES = [
+  {
+    id: 'tw-165-rpz',
+    name: '台灣 165 停止解析涉詐網站 (官方)',
+    category: '防詐騙網域清單',
+    type: 'csv_col1',
+    url: 'https://opdadm.moi.gov.tw/api/v1/no-auth/resource/api/dataset/29E8E643-88ED-4952-B21E-BD42A3B7108C/resource/272D2B20-4A12-4E76-9302-0BAFFB9A1254/download',
+    maxItems: 120000
+  },
+  {
+    id: 'tw-165-invest',
+    name: '台灣 165 假投資/博弈網站 (官方)',
+    category: '防詐騙網域清單',
+    type: 'csv_col1',
+    url: 'https://opdadm.moi.gov.tw/api/v1/no-auth/resource/api/dataset/033197D4-70F4-45EB-9FB8-6D83532B999A/resource/A00B1802-6A4A-42B4-B842-B66A2D937DAE/download',
+    maxItems: 50000
+  },
   {
     id: 'phishing-army',
     name: 'Phishing Army Blocklist',
@@ -76,42 +107,81 @@ const THREAT_LIST_SOURCES = [
   }
 ];
 
-const GEOIP_HOSTS = new Set(['api.country.is', 'ipwho.is']);
-const LIST_HOSTS = new Set([
+const INTERNAL_API_HOSTS = new Set([
+  'api.country.is',
+  'ipwho.is',
+  'rdap.org',
+  'opdadm.moi.gov.tw',
   'phishing.army',
   'openphish.com',
   'feodotracker.abuse.ch',
   'lists.blocklist.de',
   'pgl.yoyo.org'
 ]);
+
 const DANGEROUS_EXT_RE = /\.(exe|msi|bat|cmd|scr|vbs|ps1|pif|com|hta|jar|apk)(\?|$)/i;
+const VALID_ASCII_HOST_RE = /^[a-z0-9.-]+\.[a-z0-9-]{2,}$/;
 
 // In-memory state
 const tabStates = new Map();
 let geoipCache = {}; // ip -> { country: 'CN', ts: number }
-let cnIpSet = {};    // ip -> true (permanent local memory of Mainland China IPs)
+let cnIpSet = {};    // ip -> true
+let rdapCache = {};  // rootDomain -> { regTs: number, regDate: string, ts: number }
 let blockedDomains = [];
 let whitelistedDomains = [];
-let threatListsData = {}; // id -> { items: [], updatedAt: number|null, error: string|null }
+let threatListsData = {}; // id -> { itemsText: string, count: number, updatedAt: number|null, error: string|null }
 
-// Fast lookup maps built from threatListsData
 let threatDomainMap = new Map(); // domain -> { category, listName }
 let threatIpMap = new Map();     // ip -> { category, listName }
+let dnrSyncedDomains = new Set();
+let jitRuleCursor = 901;
 
 const pendingLookups = new Map();
 const lookupQueue = [];
 let activeLookups = 0;
 const MAX_CONCURRENT_LOOKUPS = 3;
 
+const pendingRdap = new Map();
 const notifyTimers = new Map();
+
+function getDomain(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function getRegistrableRoot(domain) {
+  if (!domain) return '';
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(domain) || domain.includes(':')) return '';
+  const parts = domain.toLowerCase().split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const lastTwo = parts.slice(-2).join('.');
+  if (TWO_LEVEL_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function isTrustedEstablished(domain) {
+  if (!domain) return false;
+  if (domain.endsWith('.gov.tw') || domain.endsWith('.edu.tw') || domain.endsWith('.gov')) return true;
+  const root = getRegistrableRoot(domain);
+  return TRUSTED_ESTABLISHED_ROOTS.has(root);
+}
 
 function rebuildThreatMaps() {
   threatDomainMap = new Map();
   threatIpMap = new Map();
   for (const src of THREAT_LIST_SOURCES) {
     const entry = threatListsData[src.id];
-    if (!entry || !Array.isArray(entry.items)) continue;
-    for (const item of entry.items) {
+    if (!entry) continue;
+    const list = entry.itemsText
+      ? entry.itemsText.split('\n')
+      : Array.isArray(entry.items) ? entry.items : [];
+    for (const item of list) {
+      if (!item) continue;
       if (src.type === 'ip' || /^\d{1,3}(\.\d{1,3}){3}$/.test(item)) {
         if (!threatIpMap.has(item)) {
           threatIpMap.set(item, { category: src.category, listName: src.name });
@@ -129,12 +199,14 @@ async function initStorage() {
   const data = await chrome.storage.local.get([
     'geoipCache',
     'cnIpSet',
+    'rdapCache',
     'blockedDomains',
     'whitelistedDomains',
     'threatListsData'
   ]);
   geoipCache = data.geoipCache || {};
   cnIpSet = data.cnIpSet || {};
+  rdapCache = data.rdapCache || {};
   blockedDomains = data.blockedDomains || [];
   whitelistedDomains = data.whitelistedDomains || [];
   threatListsData = data.threatListsData || {};
@@ -144,28 +216,16 @@ async function initStorage() {
 
 const storageReady = initStorage();
 
-function getDomain(url) {
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return '';
-  }
-}
-
 function isPrivateOrLocalIp(ip) {
   if (!ip) return true;
   if (ip === '::1' || ip === '0.0.0.0') return true;
-  if (ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) {
-    return true;
-  }
+  if (ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true;
   if (ip.startsWith('172.')) {
     const second = parseInt(ip.split('.')[1], 10);
     if (second >= 16 && second <= 31) return true;
   }
   const lower = ip.toLowerCase();
-  if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) {
-    return true;
-  }
+  if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) return true;
   return false;
 }
 
@@ -180,26 +240,31 @@ function isAdDomain(domain) {
 
 function matchThreatDomain(domain) {
   if (!domain) return null;
-  if (threatDomainMap.has(domain)) return threatDomainMap.get(domain);
+  if (threatDomainMap.has(domain)) return { matched: domain, ...threatDomainMap.get(domain) };
   const parts = domain.split('.');
   for (let i = 1; i < parts.length - 1; i++) {
     const parent = parts.slice(i).join('.');
-    if (threatDomainMap.has(parent)) return threatDomainMap.get(parent);
+    if (threatDomainMap.has(parent)) return { matched: parent, ...threatDomainMap.get(parent) };
   }
   return null;
 }
 
 function createEmptyTabState(url = '') {
+  const mainDomain = getDomain(url);
   return {
     url,
-    mainDomain: getDomain(url),
+    mainDomain,
+    rootDomain: getRegistrableRoot(mainDomain),
+    domainAgeDays: null,
+    domainRegDate: '',
+    scamSignals: null, // { matchedGroups: number, matchedKeywords: string[], hasOrderForm: boolean }
     redirects: [],
     connections: {},
     requestCount: 0,
     totalBytes: 0,
     keyloggers: [],
     suspiciousDownloads: [],
-    threatHits: [], // 命中三大黑名單並直接封鎖的紀錄
+    threatHits: [],
     updatedAt: Date.now()
   };
 }
@@ -212,6 +277,7 @@ function getOrCreateTabState(tabId, url = '') {
   if (url && !st.mainDomain) {
     st.url = url;
     st.mainDomain = getDomain(url);
+    st.rootDomain = getRegistrableRoot(st.mainDomain);
   }
   return st;
 }
@@ -224,11 +290,52 @@ function scheduleTabNotify(tabId) {
     const payload = buildTabSummary(tabId);
     if (!payload) return;
     chrome.tabs.sendMessage(tabId, { type: 'WEBGUARD_STATE_UPDATE', payload }).catch(() => {});
-  }, 350);
+  }, 320);
   notifyTimers.set(tabId, timer);
 }
 
-function computeStatus(st) {
+// Compute One-Page Scam / Newly Registered Domain Slow-Flash Warning
+function evaluateScamWarning(st) {
+  if (!st.mainDomain || isTrustedEstablished(st.mainDomain)) {
+    return null;
+  }
+  const age = st.domainAgeDays;
+  // Old domains (> 365 days) are immune from keyword false positives
+  if (age !== null && age > 365) {
+    return null;
+  }
+
+  const sig = st.scamSignals;
+  const kwGroups = sig?.matchedGroups || 0;
+  const kws = sig?.matchedKeywords || [];
+  const isVeryNew = age !== null && age <= 90;
+
+  if (isVeryNew && kwGroups >= 2) {
+    return {
+      slowFlash: true,
+      title: `疑似一頁式詐騙 (新網域 ${age} 天)`,
+      detail: `網域註冊僅 ${age} 天 (${st.domainRegDate})，且頁面命中一頁式特徵：${kws.slice(0, 5).join('、')}`
+    };
+  }
+  if (isVeryNew) {
+    return {
+      slowFlash: true,
+      title: `新註冊網域警示 (僅 ${age} 天)`,
+      detail: `RDAP 顯示 ${st.rootDomain} 註冊於 ${st.domainRegDate}（未滿 90 天），請留意釣魚或免洗詐騙網站`
+    };
+  }
+  if (kwGroups >= 3 || (kwGroups >= 2 && sig?.hasOrderForm)) {
+    const ageNote = age !== null ? `網域年齡 ${age} 天` : '網域年齡未滿一年或未知';
+    return {
+      slowFlash: true,
+      title: '疑似一頁式購物頁',
+      detail: `${ageNote}，命中特徵關鍵字：${kws.slice(0, 6).join('、')}`
+    };
+  }
+  return null;
+}
+
+function computeStatus(st, scamWarning) {
   const hasKeylogger = st.keyloggers.length > 0;
   const hasThreatHit = st.threatHits.length > 0;
   const connList = Object.values(st.connections);
@@ -241,33 +348,50 @@ function computeStatus(st) {
   }) || st.redirects.length >= 2;
   const hasSuspiciousDownload = st.suspiciousDownloads.length > 0;
 
+  const slowFlash = Boolean(scamWarning?.slowFlash);
+
   if (hasKeylogger) {
-    return { level: 'red', label: '偵測側錄', reason: '發現可疑第三方鍵盤/輸入監聽' };
+    return { level: 'red', label: '偵測側錄', reason: '發現可疑第三方鍵盤/輸入監聽', slowFlash };
   }
   if (hasThreatHit) {
     return {
       level: 'blackgold',
       label: `黑金封鎖 (${st.threatHits.length})`,
-      reason: '命中防詐騙／威脅IP／廣告追蹤黑名單，已直接封鎖'
+      reason: '命中 165／防詐騙／威脅IP／廣告追蹤黑名單，已直接封鎖',
+      slowFlash
     };
   }
   if (hasCN) {
-    return { level: 'black', label: '含大陸 IP', reason: '偵測到連線至中國大陸 IP 節點' };
+    return {
+      level: 'black',
+      label: slowFlash ? `含大陸IP · ${scamWarning.title}` : '含大陸 IP',
+      reason: scamWarning ? scamWarning.detail : '偵測到連線至中國大陸 IP 節點',
+      slowFlash
+    };
+  }
+  if (scamWarning) {
+    return {
+      level: 'scamwarn',
+      label: scamWarning.title,
+      reason: scamWarning.detail,
+      slowFlash: true
+    };
   }
   if (hasAd || hasJump || hasSuspiciousDownload) {
     const reasons = [];
     if (hasAd) reasons.push('廣告/追蹤');
     if (hasJump) reasons.push('跨站跳板');
     if (hasSuspiciousDownload) reasons.push('可疑下載');
-    return { level: 'orange', label: reasons.join(' · '), reason: reasons.join('、') };
+    return { level: 'orange', label: reasons.join(' · '), reason: reasons.join('、'), slowFlash: false };
   }
-  return { level: 'green', label: '安全網站', reason: '未發現側錄、黑名單、大陸 IP 或異常跳板' };
+  return { level: 'green', label: '安全網站', reason: '未發現側錄、165黑名單、大陸 IP 或一頁式風險', slowFlash: false };
 }
 
 function buildTabSummary(tabId) {
   const st = tabStates.get(tabId);
   if (!st) return null;
-  const status = computeStatus(st);
+  const scamWarning = evaluateScamWarning(st);
+  const status = computeStatus(st, scamWarning);
   const connections = Object.values(st.connections).sort((a, b) => {
     if (a.isCN !== b.isCN) return a.isCN ? -1 : 1;
     if (a.isAd !== b.isAd) return a.isAd ? -1 : 1;
@@ -279,6 +403,10 @@ function buildTabSummary(tabId) {
   return {
     url: st.url,
     mainDomain: st.mainDomain,
+    rootDomain: st.rootDomain,
+    domainAgeDays: st.domainAgeDays,
+    domainRegDate: st.domainRegDate,
+    scamWarning,
     isHttps: st.url.startsWith('https://'),
     status,
     requestCount: st.requestCount,
@@ -291,13 +419,13 @@ function buildTabSummary(tabId) {
     redirects: st.redirects.slice(-15),
     keyloggers: st.keyloggers.slice(-15),
     suspiciousDownloads: st.suspiciousDownloads.slice(-10),
-    threatHits: st.threatHits.slice(-20),
+    threatHits: st.threatHits.slice(-25),
     connections: connections.slice(0, 60),
     isWhitelisted: whitelistedDomains.includes(st.mainDomain)
   };
 }
 
-// GeoIP Lookup with permanent CN IP cache
+// Persist GeoIP & RDAP caches
 let saveCacheTimer = null;
 function scheduleCacheSave() {
   if (saveCacheTimer) return;
@@ -306,12 +434,66 @@ function scheduleCacheSave() {
     const keys = Object.keys(geoipCache);
     if (keys.length > 5000) {
       keys.sort((a, b) => (geoipCache[a].ts || 0) - (geoipCache[b].ts || 0));
-      for (let i = 0; i < keys.length - 5000; i++) {
-        delete geoipCache[keys[i]];
-      }
+      for (let i = 0; i < keys.length - 5000; i++) delete geoipCache[keys[i]];
     }
-    chrome.storage.local.set({ geoipCache, cnIpSet });
+    const rKeys = Object.keys(rdapCache);
+    if (rKeys.length > 3000) {
+      rKeys.sort((a, b) => (rdapCache[a].ts || 0) - (rdapCache[b].ts || 0));
+      for (let i = 0; i < rKeys.length - 3000; i++) delete rdapCache[rKeys[i]];
+    }
+    chrome.storage.local.set({ geoipCache, cnIpSet, rdapCache });
   }, 1500);
+}
+
+// RDAP Lookup (Domain Registration Age in Days, cached locally)
+async function lookupDomainAge(rootDomain) {
+  await storageReady;
+  if (!rootDomain || isTrustedEstablished(rootDomain)) return null;
+
+  const cached = rdapCache[rootDomain];
+  if (cached && cached.regTs) {
+    const ageDays = Math.max(0, Math.floor((Date.now() - cached.regTs) / 86400000));
+    return { ageDays, regDate: cached.regDate };
+  }
+  if (pendingRdap.has(rootDomain)) return pendingRdap.get(rootDomain);
+
+  const p = (async () => {
+    try {
+      const res = await fetch(`https://rdap.org/domain/${encodeURIComponent(rootDomain)}`, {
+        headers: { Accept: 'application/rdap+json, application/json' },
+        signal: AbortSignal.timeout(5500)
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      const events = Array.isArray(json?.events) ? json.events : [];
+      const regEv = events.find((e) => e.eventAction === 'registration' && e.eventDate);
+      if (!regEv) return null;
+      const regTs = Date.parse(regEv.eventDate);
+      if (Number.isNaN(regTs)) return null;
+      const regDate = regEv.eventDate.slice(0, 10);
+      rdapCache[rootDomain] = { regTs, regDate, ts: Date.now() };
+      scheduleCacheSave();
+      const ageDays = Math.max(0, Math.floor((Date.now() - regTs) / 86400000));
+      return { ageDays, regDate };
+    } catch {
+      return null;
+    } finally {
+      pendingRdap.delete(rootDomain);
+    }
+  })();
+
+  pendingRdap.set(rootDomain, p);
+  return p;
+}
+
+async function ensureTabRdapChecked(tabId, st) {
+  if (!st.rootDomain || st.domainAgeDays !== null || isTrustedEstablished(st.mainDomain)) return;
+  const info = await lookupDomainAge(st.rootDomain);
+  if (info) {
+    st.domainAgeDays = info.ageDays;
+    st.domainRegDate = info.regDate;
+    scheduleTabNotify(tabId);
+  }
 }
 
 async function fetchGeoIpFromNetwork(ip) {
@@ -375,35 +557,52 @@ async function lookupIpCountry(ip) {
   return promise;
 }
 
-// Parse & Update external threat lists manually
+// Parse external threat lists (including Taiwan 165 official CSVs)
+function normalizeHostCandidate(raw) {
+  let s = raw.trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('://')) {
+    try {
+      s = new URL(s).hostname.toLowerCase();
+    } catch {
+      s = s.replace(/^https?:\/\//, '').split('/')[0];
+    }
+  } else {
+    s = s.split('/')[0].split(':')[0];
+  }
+  s = s.replace(/^\*\./, '').replace(/^www\./, '');
+  if (VALID_ASCII_HOST_RE.test(s)) return s;
+  return '';
+}
+
 function parseListText(text, src) {
   const lines = text.split(/\r?\n/);
   const result = [];
   const seen = new Set();
 
-  for (let raw of lines) {
-    const line = raw.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     if (!line || line.startsWith('#') || line.startsWith('!') || line.startsWith(';')) continue;
 
     let item = '';
-    if (src.type === 'hosts') {
+    if (src.type === 'csv_col1') {
+      if (i === 0 && (line.includes('網域') || line.includes('網址') || line.includes('網站'))) continue;
+      const cols = line.split(',');
+      if (cols.length >= 2) {
+        item = normalizeHostCandidate(cols[1].replace(/^"|"$/g, ''));
+      }
+    } else if (src.type === 'hosts') {
       const parts = line.split(/\s+/);
       const host = parts.length >= 2 ? parts[1] : parts[0];
       if (host && host !== 'localhost' && host !== '0.0.0.0' && host !== '127.0.0.1') {
-        item = host.toLowerCase();
+        item = normalizeHostCandidate(host);
       }
     } else if (src.type === 'url_to_domain') {
-      try {
-        item = new URL(line).hostname.toLowerCase();
-      } catch {
-        // ignore invalid url
-      }
+      item = normalizeHostCandidate(line);
     } else if (src.type === 'ip') {
-      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(line)) {
-        item = line;
-      }
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(line)) item = line;
     } else {
-      item = line.toLowerCase().replace(/^\*\./, '');
+      item = normalizeHostCandidate(line);
     }
 
     if (item && !seen.has(item)) {
@@ -419,20 +618,23 @@ async function updateSingleList(id) {
   const src = THREAT_LIST_SOURCES.find((s) => s.id === id);
   if (!src) return { ok: false, error: '找不到清單' };
   try {
-    const res = await fetch(src.url, { signal: AbortSignal.timeout(15000), cache: 'no-store' });
+    const res = await fetch(src.url, { signal: AbortSignal.timeout(25000), cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const text = await res.text();
     const items = parseListText(text, src);
     threatListsData[src.id] = {
-      items,
+      itemsText: items.join('\n'),
+      count: items.length,
       updatedAt: Date.now(),
       error: null
     };
     return { ok: true, count: items.length };
   } catch (err) {
+    const prev = threatListsData[src.id];
     threatListsData[src.id] = {
-      items: threatListsData[src.id]?.items || [],
-      updatedAt: threatListsData[src.id]?.updatedAt || null,
+      itemsText: prev?.itemsText || '',
+      count: prev?.count || 0,
+      updatedAt: prev?.updatedAt || null,
       error: err.message || '下載失敗'
     };
     return { ok: false, error: err.message };
@@ -442,35 +644,44 @@ async function updateSingleList(id) {
 function getListsMetadata() {
   return THREAT_LIST_SOURCES.map((src) => {
     const entry = threatListsData[src.id];
+    const count = entry?.count ?? (entry?.items ? entry.items.length : 0);
     return {
       id: src.id,
       name: src.name,
       category: src.category,
       url: src.url,
-      count: entry?.items?.length || 0,
+      count,
       updatedAt: entry?.updatedAt || null,
       error: entry?.error || null
     };
   });
 }
 
-// Dynamic declarativeNetRequest blocking (User blocked + External 3-category lists)
 const ALL_RESOURCE_TYPES = [
-  'main_frame',
-  'sub_frame',
-  'stylesheet',
-  'script',
-  'image',
-  'font',
-  'object',
-  'xmlhttprequest',
-  'ping',
-  'media',
-  'websocket',
-  'other'
+  'main_frame', 'sub_frame', 'stylesheet', 'script', 'image',
+  'font', 'object', 'xmlhttprequest', 'ping', 'media', 'websocket', 'other'
 ];
 
+async function addJitBlockRule(target) {
+  if (dnrSyncedDomains.has(target)) return;
+  dnrSyncedDomains.add(target);
+  const id = jitRuleCursor++;
+  if (jitRuleCursor > 999) jitRuleCursor = 901;
+  try {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: [id],
+      addRules: [{
+        id,
+        priority: 2,
+        action: { type: 'block' },
+        condition: { urlFilter: `||${target}^`, resourceTypes: ALL_RESOURCE_TYPES }
+      }]
+    });
+  } catch {}
+}
+
 async function syncDynamicBlockRules() {
+  dnrSyncedDomains = new Set();
   try {
     const existing = await chrome.declarativeNetRequest.getDynamicRules();
     const removeRuleIds = existing.map((r) => r.id);
@@ -478,29 +689,28 @@ async function syncDynamicBlockRules() {
     const addRules = [];
     let ruleId = 1;
 
-    // 1. User custom blocked domains (priority 2)
+    // 1..900: User manually blocked domains
     for (const domain of blockedDomains) {
-      if (ruleId > 1000) break;
+      if (ruleId > 900) break;
+      dnrSyncedDomains.add(domain);
       addRules.push({
         id: ruleId++,
-        priority: 2,
+        priority: 3,
         action: { type: 'block' },
-        condition: {
-          urlFilter: `||${domain}^`,
-          resourceTypes: ALL_RESOURCE_TYPES
-        }
+        condition: { urlFilter: `||${domain}^`, resourceTypes: ALL_RESOURCE_TYPES }
       });
     }
 
-    // 2. External threat lists (direct block)
+    // 1001..maxRules: Pre-loaded top slice of external threat lists (901..999 reserved for JIT 150k hits)
+    ruleId = 1001;
     const maxRulesLimit = Math.min(
-      chrome.declarativeNetRequest.MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES || 25000,
+      chrome.declarativeNetRequest.MAX_NUMBER_OF_DYNAMIC_RULES || 25000,
       25000
     );
 
     const combinedTargets = new Set();
     for (const domain of threatDomainMap.keys()) {
-      if (!LIST_HOSTS.has(domain)) combinedTargets.add(domain);
+      if (!INTERNAL_API_HOSTS.has(domain)) combinedTargets.add(domain);
     }
     for (const ip of threatIpMap.keys()) {
       combinedTargets.add(ip);
@@ -508,38 +718,36 @@ async function syncDynamicBlockRules() {
 
     for (const target of combinedTargets) {
       if (ruleId >= maxRulesLimit) break;
+      dnrSyncedDomains.add(target);
       addRules.push({
         id: ruleId++,
         priority: 1,
         action: { type: 'block' },
-        condition: {
-          urlFilter: `||${target}^`,
-          resourceTypes: ALL_RESOURCE_TYPES
-        }
+        condition: { urlFilter: `||${target}^`, resourceTypes: ALL_RESOURCE_TYPES }
       });
     }
 
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds,
-      addRules
-    });
-  } catch (err) {
-    console.warn('Failed to sync full DNR rules, retrying with 4500 cap:', err);
+    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+  } catch {
     try {
       const existing = await chrome.declarativeNetRequest.getDynamicRules();
       const removeRuleIds = existing.map((r) => r.id);
       const fallbackRules = [];
       let id = 1;
       for (const domain of blockedDomains) {
+        if (id > 900) break;
+        dnrSyncedDomains.add(domain);
         fallbackRules.push({
           id: id++,
-          priority: 2,
+          priority: 3,
           action: { type: 'block' },
           condition: { urlFilter: `||${domain}^`, resourceTypes: ALL_RESOURCE_TYPES }
         });
       }
+      id = 1001;
       for (const target of threatDomainMap.keys()) {
-        if (id > 4500) break;
+        if (id > 4800) break;
+        dnrSyncedDomains.add(target);
         fallbackRules.push({
           id: id++,
           priority: 1,
@@ -548,28 +756,29 @@ async function syncDynamicBlockRules() {
         });
       }
       await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules: fallbackRules });
-    } catch (e2) {
-      console.warn('DNR fallback failed:', e2);
-    }
+    } catch {}
   }
 }
 
-// Reset tab state on main frame navigation start
+// Reset tab state on main frame navigation start & trigger RDAP age check
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (details.frameId !== 0 || details.tabId < 0) return;
   if (!details.url.startsWith('http')) return;
-  tabStates.set(details.tabId, createEmptyTabState(details.url));
+  const st = createEmptyTabState(details.url);
+  tabStates.set(details.tabId, st);
+  ensureTabRdapChecked(details.tabId, st);
 });
 
-// Check incoming requests against the 3 external lists (fires even if DNR blocks it!)
+// Check all 150k+ domains in real time (even beyond DNR static cap -> JIT block!)
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
     const domain = getDomain(details.url);
-    if (!domain || GEOIP_HOSTS.has(domain) || LIST_HOSTS.has(domain)) return;
+    if (!domain || INTERNAL_API_HOSTS.has(domain)) return;
 
-    const hit = matchThreatDomain(domain) || threatIpMap.get(domain);
+    const hit = matchThreatDomain(domain) || (threatIpMap.has(domain) ? { matched: domain, ...threatIpMap.get(domain) } : null);
     if (hit) {
+      addJitBlockRule(hit.matched);
       const st = getOrCreateTabState(details.tabId, details.type === 'main_frame' ? details.url : '');
       const exists = st.threatHits.some((h) => h.target === domain);
       if (!exists) {
@@ -587,7 +796,6 @@ chrome.webRequest.onBeforeRequest.addListener(
   { urls: ['<all_urls>'] }
 );
 
-// Track redirects (跳板)
 chrome.webRequest.onBeforeRedirect.addListener(
   (details) => {
     if (details.tabId < 0) return;
@@ -602,23 +810,27 @@ chrome.webRequest.onBeforeRedirect.addListener(
     if (details.type === 'main_frame' && details.redirectUrl) {
       st.url = details.redirectUrl;
       st.mainDomain = getDomain(details.redirectUrl);
+      st.rootDomain = getRegistrableRoot(st.mainDomain);
+      st.domainAgeDays = null;
+      ensureTabRdapChecked(details.tabId, st);
     }
     scheduleTabNotify(details.tabId);
   },
   { urls: ['<all_urls>'] }
 );
 
-// Track completed requests, size, IP & GeoIP
 chrome.webRequest.onCompleted.addListener(
   async (details) => {
     if (details.tabId < 0) return;
     const domain = getDomain(details.url);
-    if (!domain || GEOIP_HOSTS.has(domain) || LIST_HOSTS.has(domain)) return;
+    if (!domain || INTERNAL_API_HOSTS.has(domain)) return;
 
     const st = getOrCreateTabState(details.tabId, details.type === 'main_frame' ? details.url : '');
     if (details.type === 'main_frame') {
       st.url = details.url;
       st.mainDomain = domain;
+      st.rootDomain = getRegistrableRoot(domain);
+      ensureTabRdapChecked(details.tabId, st);
     }
 
     st.requestCount += 1;
@@ -630,9 +842,9 @@ chrome.webRequest.onCompleted.addListener(
     }
     st.totalBytes += bytes;
 
-    // Also check resolved IP against threatIpMap
     if (details.ip && threatIpMap.has(details.ip)) {
       const hit = threatIpMap.get(details.ip);
+      addJitBlockRule(details.ip);
       const exists = st.threatHits.some((h) => h.target === details.ip);
       if (!exists) {
         st.threatHits.push({
@@ -679,7 +891,6 @@ chrome.webRequest.onCompleted.addListener(
   ['responseHeaders']
 );
 
-// Track suspicious downloads
 chrome.downloads.onCreated.addListener((item) => {
   const nameOrUrl = item.filename || item.url || '';
   if (DANGEROUS_EXT_RE.test(nameOrUrl)) {
@@ -712,13 +923,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const tabId = msg.tabId ?? sender.tab?.id;
     storageReady.then(() => {
       if (tabId !== undefined) {
-        getOrCreateTabState(tabId, sender.tab?.url || '');
+        const st = getOrCreateTabState(tabId, sender.tab?.url || '');
+        ensureTabRdapChecked(tabId, st);
         sendResponse({ ok: true, payload: buildTabSummary(tabId) });
       } else {
         sendResponse({ ok: false });
       }
     });
     return true;
+  }
+
+  if (msg.type === 'WEBGUARD_PAGE_SCAM_SIGNALS' && sender.tab?.id >= 0) {
+    const st = getOrCreateTabState(sender.tab.id, sender.tab.url);
+    st.scamSignals = {
+      matchedGroups: msg.matchedGroups || 0,
+      matchedKeywords: msg.matchedKeywords || [],
+      hasOrderForm: Boolean(msg.hasOrderForm)
+    };
+    ensureTabRdapChecked(sender.tab.id, st);
+    scheduleTabNotify(sender.tab.id);
+    return false;
   }
 
   if (msg.type === 'WEBGUARD_KEYLOGGER_ALERT' && sender.tab?.id >= 0) {
@@ -773,7 +997,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ok: true,
         lists: getListsMetadata(),
         totalDomains: threatDomainMap.size,
-        totalIps: threatIpMap.size
+        totalIps: threatIpMap.size,
+        blockedDomains
       });
     });
     return true;
@@ -857,6 +1082,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         whitelistedDomains,
         cnCacheCount: Object.keys(cnIpSet).length,
         geoipCacheCount: Object.keys(geoipCache).length,
+        rdapCacheCount: Object.keys(rdapCache).length,
         threatListTotal: threatDomainMap.size + threatIpMap.size
       });
     });
@@ -867,7 +1093,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     storageReady.then(async () => {
       geoipCache = {};
       cnIpSet = {};
-      await chrome.storage.local.set({ geoipCache, cnIpSet });
+      rdapCache = {};
+      await chrome.storage.local.set({ geoipCache, cnIpSet, rdapCache });
       sendResponse({ ok: true });
     });
     return true;
