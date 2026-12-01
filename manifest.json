@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "WebGuard Island - 資安靈動島",
-  "version": "1.0.0",
-  "description": "右上角靈動島即時顯示網站安全狀態（安全/廣告跳板/大陸IP/側錄），支援網站大小、連線數透視與免點假X安全關廣告。",
+  "version": "1.1.0",
+  "description": "右上角靈動島即時顯示網站安全狀態（安全/廣告跳板/大陸IP/黑金165封鎖/側錄/一頁式慢閃警示），支援RDAP網域年齡與KO廣告。",
   "permissions": [
     "webRequest",
     "webNavigation",
     "storage",
+    "unlimitedStorage",
     "tabs",
     "downloads",
     "declarativeNetRequest"
